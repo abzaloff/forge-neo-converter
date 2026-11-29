@@ -21,10 +21,17 @@ import forge_neo_converter_core as converter_core  # noqa: E402
 # Refresh an older cached core so newly added converter modes are available.
 if not all(
     hasattr(converter_core, name)
-    for name in ("TEXT_ENCODER_PROFILE", "convert_text_encoder")
+    for name in (
+        "TEXT_ENCODER_PROFILE",
+        "convert_text_encoder",
+        "ANY_QUANT_INPUT_SUPPORTED",
+        "AUTO_DETECT_PROFILE",
+        "STREAMING_PIPELINE_ENABLED",
+    )
 ) or "w6a8_convrot" not in converter_core.TARGET_FORMATS:
     converter_core = importlib.reload(converter_core)
 
+AUTO_DETECT_PROFILE = converter_core.AUTO_DETECT_PROFILE
 TARGET_FORMATS = converter_core.TARGET_FORMATS
 TEXT_ENCODER_PROFILE = converter_core.TEXT_ENCODER_PROFILE
 convert_model = converter_core.convert_model
@@ -193,8 +200,10 @@ def refresh_text_encoder_dropdown():
 def create_converter_tab():
     model_choices = list_model_choices()
     text_encoder_choices = list_text_encoder_choices()
-    types = [model_type for model_type in model_types() if model_type != TEXT_ENCODER_PROFILE]
-    default_type = "Flux1 / Flux2" if "Flux1 / Flux2" in types else (types[0] if types else None)
+    types = [AUTO_DETECT_PROFILE] + [
+        model_type for model_type in model_types() if model_type != TEXT_ENCODER_PROFILE
+    ]
+    default_type = AUTO_DETECT_PROFILE
 
     with gr.Blocks(analytics_enabled=False) as converter_interface:
         with gr.Tabs(elem_id="forge_neo_converter_modes"):

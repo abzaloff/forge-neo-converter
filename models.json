@@ -111,7 +111,7 @@
     },
     "Unknown": {
       "_note": "Conservative universal fallback for unfamiliar architectures.",
-      "blacklist": ["bias", "norm", "scale", "final_layer", "proj_out", "head", "text_embedding", "time_embedding", "time_projection", "embedder", "adaln", "t_embedder", "x_embedder", "y_embedder", "context_embedder", "pos_emb", "patch_embed", "pos_embed", "class_embedding", "single_stream_modulation", "double_stream_modulation", "img_in", "txt_in", "time_in", "vector_in", "guidance_in"],
+      "blacklist": ["bias", "norm", "scale", "final_layer", "proj_out", "head", "text_embedding", "time_embedding", "time_projection", "embedder", "adaln", "t_embedder", "x_embedder", "y_embedder", "context_embedder", "pos_emb", "patch_embed", "pos_embed", "class_embedding", "single_stream_modulation", "double_stream_modulation", "img_in", "txt_in", "time_in", "vector_in", "guidance_in", "first.weight", "first.bias", "last.linear", "tmlp", "tproj", "txtmlp", "txtfusion"],
       "fp8_layers": [],
       "preserve_extended_metadata": false
     },
