@@ -890,6 +890,97 @@ class CoreTests(unittest.TestCase):
                 ).item()
                 self.assertGreater(cos_sim, 0.98, f"{key} cos_sim={cos_sim}")
 
+    @unittest.skipUnless(
+        torch.cuda.is_available() and core.AsymW4A8Int8Layout is not None,
+        "CUDA and AsymW4A8Int8Layout are required for metadata-free W6A8 regression test",
+    )
+    def test_metadata_free_w6a8_input_is_detected_from_packed_shapes(self):
+        torch.manual_seed(2027)
+        for n, k in ((64, 256), (128, 512)):
+            orig = (torch.randn((n, k), dtype=torch.bfloat16) * 0.05)
+            w_cuda = orig.to(device="cuda", dtype=torch.bfloat16)
+            variants = [
+                (
+                    "w6a8_g32",
+                    32,
+                    *core._w6a8_quantize(w_cuda),
+                ),
+                (
+                    "w6a8_g16",
+                    16,
+                    *core.AsymW4A8Int8Layout.quantize(
+                        w_cuda,
+                        group_size=16,
+                        convrot_groupsize=256,
+                        scale_dtype=torch.float8_e4m3fn,
+                        codebook=False,
+                        bits=6,
+                    ),
+                ),
+                (
+                    "w4a8_g16",
+                    16,
+                    *core.AsymW4A8Int8Layout.quantize(
+                        w_cuda,
+                        group_size=16,
+                        convrot_groupsize=256,
+                        scale_dtype=torch.float8_e4m3fn,
+                    ),
+                ),
+            ]
+            for label, expected_gs, qdata, params in variants:
+                with self.subTest(shape=(n, k), variant=label), tempfile.TemporaryDirectory() as temp_dir:
+                    state_tensors = core.AsymW4A8Int8Layout.state_dict_tensors(qdata, params)
+                    sd = {
+                        f"blocks.0.linear.weight{suffix}": tensor.cpu()
+                        for suffix, tensor in state_tensors.items()
+                    }
+                    src = os.path.join(temp_dir, "nometa-bf16.safetensors")
+                    safetensors.torch.save_file(sd, src)
+
+                    plan = core.inspect_streaming_input(src)
+                    spec = plan.dequant_specs["blocks.0.linear.weight"]
+                    self.assertEqual(spec["group_size"], expected_gs)
+                    self.assertEqual(tuple(spec["orig_shape"]), (n, k))
+
+                    _, fp16_path = core.convert_model(src, "Other/Unknown", "fp16", "cuda")
+                    out_sd = safetensors.torch.load_file(fp16_path)
+                    self.assertEqual(set(out_sd.keys()), {"blocks.0.linear.weight"})
+                    rec = out_sd["blocks.0.linear.weight"]
+                    self.assertEqual(tuple(rec.shape), (n, k))
+                    cos_sim = torch.nn.functional.cosine_similarity(
+                        orig.float().flatten(),
+                        rec.float().flatten(),
+                        dim=0,
+                    ).item()
+                    self.assertGreater(cos_sim, 0.95, f"{label} ({n}x{k}) cos_sim={cos_sim}")
+
+    def test_metadata_free_w4a8_family_with_unrecognized_shapes_is_rejected_before_writing(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = os.path.join(temp_dir, "model-bf16.safetensors")
+            output = os.path.join(temp_dir, "model-fp16.safetensors")
+            safetensors.torch.save_file(
+                {
+                    "blocks.0.linear.weight": torch.zeros((64, 100), dtype=torch.int8),
+                    "blocks.0.linear.weight_s_rel": torch.zeros((64, 7), dtype=torch.uint8),
+                    "blocks.0.linear.weight_s_channel": torch.ones((64,), dtype=torch.float32),
+                },
+                source,
+            )
+            safetensors.torch.save_file(
+                {"sentinel": torch.tensor(42, dtype=torch.int64)},
+                output,
+                metadata={"state": "old"},
+            )
+
+            with self.assertRaisesRegex(ValueError, "Cannot determine W4A8/W6A8 layout"):
+                core.convert_model(source, "Other/Unknown", "fp16", "cpu")
+
+            preserved = safetensors.torch.load_file(output)
+            self.assertEqual(set(preserved), {"sentinel"})
+            self.assertEqual(preserved["sentinel"].item(), 42)
+            self.assertFalse(any(name.endswith(".partial") for name in os.listdir(temp_dir)))
+
 
 class UiTests(unittest.TestCase):
     @classmethod

@@ -373,7 +373,7 @@ def _collect_quant_layers(dtypes, metadata, embedded_quant_layers):
         if layer in quant_layers:
             continue
         if f"{layer}.weight_s_rel" in dtypes and f"{layer}.weight_s_channel" in dtypes:
-            quant_layers[layer] = {"format": "asym_w4a8_int8"}
+            quant_layers[layer] = {"format": "asym_w4a8_int8", "_auto_detected": True}
         elif dtype == torch.uint8 and f"{layer}.weight_scale" in dtypes and f"{layer}.weight_scale_2" in dtypes:
             quant_layers[layer] = {"format": "nvfp4"}
         elif (
@@ -386,6 +386,99 @@ def _collect_quant_layers(dtypes, metadata, embedded_quant_layers):
             quant_layers[layer] = {"format": "awq_w4a16"}
 
     return quant_layers
+
+
+_W4A8_FAMILY_LAYOUTS = (
+    (4, W4A8_QUANT_GROUPSIZE),
+    (6, W6A8_QUANT_GROUPSIZE),
+    (6, 16),
+)
+
+
+def _resolve_w4a8_family_geometry(
+    layer,
+    fmt,
+    info,
+    params_conf,
+    w_shape,
+    s_rel_shape,
+    has_codebook,
+    convrot_gs,
+):
+    """Infer or validate (bits, group_size, k) from W4A8/W6A8 packed storage shapes."""
+    if len(w_shape) != 2 or len(s_rel_shape) != 2:
+        raise ValueError(
+            f"{layer}: invalid W4A8/W6A8 tensor shapes weight={tuple(w_shape)}, "
+            f"s_rel={tuple(s_rel_shape)}."
+        )
+    n, packed_cols = int(w_shape[0]), int(w_shape[1])
+    groups = int(s_rel_shape[1])
+    if groups <= 0 or int(s_rel_shape[0]) != n:
+        raise ValueError(
+            f"{layer}: invalid W4A8/W6A8 tensor shapes weight={tuple(w_shape)}, "
+            f"s_rel={tuple(s_rel_shape)}."
+        )
+
+    explicit_gs = info.get("group_size", params_conf.get("group_size"))
+    if info.get("_auto_detected"):
+        bits_hint = None
+    elif fmt in ("w6a8_int8", "w6a8_convrot"):
+        bits_hint = 6
+    elif fmt in ("asym_w4a8_int8", "w4a8_convrot"):
+        bits_hint = 4
+    else:
+        bits_hint = None
+
+    if has_codebook:
+        if bits_hint == 6:
+            raise ValueError(
+                f"{layer}: W6A8 checkpoint cannot have a codebook tensor ({layer}.weight_codebook)."
+            )
+        allowed_bits = (4,)
+    elif bits_hint is not None:
+        allowed_bits = (bits_hint,)
+    else:
+        allowed_bits = (4, 6)
+
+    if explicit_gs is not None:
+        gs = int(explicit_gs)
+        k = groups * gs
+        bits = (packed_cols * 8) // k if gs > 0 and k > 0 else 0
+        if (
+            gs < 4
+            or bits not in allowed_bits
+            or k * bits != packed_cols * 8
+        ):
+            raise ValueError(
+                f"{layer}: packed weight width {packed_cols} does not match "
+                f"group_size={gs} (K={k}) at 4 or 6 bits."
+            )
+    else:
+        candidates = [
+            (cand_bits, cand_gs, groups * cand_gs)
+            for cand_bits, cand_gs in _W4A8_FAMILY_LAYOUTS
+            if cand_bits in allowed_bits and groups * cand_gs * cand_bits == packed_cols * 8
+        ]
+        if len(candidates) != 1:
+            raise ValueError(
+                f"Cannot determine W4A8/W6A8 layout for '{layer}' "
+                f"(weight {tuple(w_shape)}, s_rel {tuple(s_rel_shape)}): "
+                "no quantization metadata or comfy_quant marker and the packed shapes "
+                "do not uniquely match W4A8 (group 16) or W6A8 (group 32/16). "
+                "Re-export the checkpoint with metadata. No output written."
+            )
+        bits, gs, k = candidates[0]
+
+    if k % 16 != 0 or k % convrot_gs != 0:
+        raise ValueError(
+            f"{layer}: inferred K={k} must be divisible by 16 and convrot_groupsize={convrot_gs}."
+        )
+    if bits == 6 and (gs % 16 != 0 or k % 32 != 0):
+        raise ValueError(
+            f"{layer}: 6-bit W6A8 storage requires group_size % 16 == 0 and K % 32 == 0, "
+            f"got group_size={gs}, K={k}."
+        )
+    return bits, gs, k
 
 
 def _build_dequant_plan(keys, dtypes, shapes, quant_layers):
@@ -521,16 +614,21 @@ def _build_dequant_plan(keys, dtypes, shapes, quant_layers):
             for opt_key in (corr_key, cb_key, extra_scale_key):
                 if opt_key is not None:
                     skipped_keys.add(opt_key)
-            default_gs = W6A8_QUANT_GROUPSIZE if fmt in ("w6a8_int8", "w6a8_convrot") else W4A8_QUANT_GROUPSIZE
-            group_size = int(
-                info.get("group_size", params_conf.get("group_size", default_gs))
-            )
             convrot_gs = int(
                 info.get("convrot_groupsize", params_conf.get("convrot_groupsize", CONVROT_GROUPSIZE))
             )
-            s_rel_shape = shapes[s_rel_key]
+            bits, group_size, k_cols = _resolve_w4a8_family_geometry(
+                layer,
+                fmt,
+                info,
+                params_conf,
+                w_shape,
+                shapes[s_rel_key],
+                cb_key is not None,
+                convrot_gs,
+            )
             orig_shape = _extract_orig_shape(
-                info, params_conf, w_shape[0], s_rel_shape[1] * group_size, bias_shape=bias_shape
+                info, params_conf, w_shape[0], k_cols, bias_shape=bias_shape
             )
             dequant_specs[weight_key] = {
                 "kind": "w4a8_int8",
@@ -541,6 +639,7 @@ def _build_dequant_plan(keys, dtypes, shapes, quant_layers):
                 "group_size": group_size,
                 "convrot_groupsize": convrot_gs,
                 "orig_shape": orig_shape,
+                "bits": bits,
             }
 
         elif fmt == "awq_w4a16":
